@@ -197,6 +197,11 @@ int sem_getvalue_fake(void **s, int *val);
 
 /* Boehm stop-the-world bridge. */
 extern uintptr_t g_il2cpp_base;
+void gc_register_thread(unsigned long tid, uint32_t handle);
+void gc_unregister_thread(unsigned long tid);
+void gc_crit_enter(void);
+void gc_crit_exit(void);
+void gc_install_reg_root_hook(void);
 int pthread_kill_gc(pthread_t t, int sig);
 
 #endif

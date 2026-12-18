@@ -16,6 +16,7 @@ void jni_init(void);
 
 void *jni_make_string(const char *utf);
 void *jni_make_object(const char *label);
+void *jni_reg_local(void *ref);
 
 const char *jni_locale_language(void);
 const char *jni_locale_country(void);

@@ -16,6 +16,7 @@
 #include "error.h"
 #include "so_util.h"
 #include "imports.h"
+#include "libc_shim.h"
 #include "jni_fake.h"
 #include "android_native_unity.h"
 #include "opensles.h"
@@ -85,6 +86,14 @@
 #define ACPC_DN_WWW_TIMEOUT        0x0293f658u
 #define ACPC_CD_WWW_TIMEOUT        0x03935680u
 
+#define ACPC_RUNTIME_PERM_REQUEST  0x0294a34cu
+#define ACPC_SHARE_ON_PROCESS      0x02bcc134u
+#define ACPC_SHARE_ERR_META_SLOT   0x05c319c0u
+#define ACPC_IL2CPP_INIT_META      0x02838b28u
+#define ACPC_IL2CPP_OBJ_NEW        0x02838d5cu
+#define ACPC_SYSTEM_OBJ_CTOR       0x053451f4u
+#define ACPC_NASDK_WAIT_FLAG_SITE  0x0323b048u
+
 void unity_environment_init(const char *data_root);
 
 static void *heap_so_base = NULL;
@@ -92,9 +101,30 @@ static size_t heap_so_limit = 0;
 
 void  *g_mmap_arena_base = NULL;
 size_t g_mmap_arena_size = 0;
+size_t g_mmap_big_align  = MMAP_ARENA_ALIGN_36;
+size_t g_total_heap_bytes = 0;
 static void  *g_oc_pool_base = NULL;
 static size_t g_oc_pool_size = 0;
 extern int oc_arena_init(void *window, size_t window_bytes, void *pool, size_t pool_bytes);
+
+static AppletHookCookie g_applet_hook;
+static volatile int g_boot_boost_active = 0;
+
+static void nx_applet_hook_cb(AppletHookType hook, void *param) {
+  (void)param;
+  if (hook == AppletHookType_OnFocusState) {
+    if (appletGetFocusState() != AppletFocusState_InFocus) {
+      cpu_boost(0);
+    } else if (__atomic_load_n(&g_boot_boost_active, __ATOMIC_ACQUIRE)) {
+      cpu_boost(1);
+    } else {
+      perf_init_handheld_460();
+    }
+  } else if (hook == AppletHookType_OnOperationMode) {
+    if (!__atomic_load_n(&g_boot_boost_active, __ATOMIC_ACQUIRE))
+      perf_init_handheld_460();
+  }
+}
 
 so_module main_mod, unity_mod, il2cpp_mod, tone_mod;
 
@@ -292,6 +322,80 @@ static int nx_disable_ar_entry(uintptr_t ib) {
   };
   return nx_install_absolute_hook((uint32_t *)(ib + ACPC_AR_ENTRY_CONFIRM),
                                   expected, (uintptr_t)&nx_ar_close_entry);
+}
+
+/* Immediately deny Android runtime permissions (Camera/Mic/Storage) via the
+ * managed Action<bool> callback so no menu stalls waiting for Android's dialog. */
+static void nx_runtime_permission_deny(void *permission, void *callback,
+                                       const void *method) {
+  (void)permission;
+  (void)method;
+  if (!callback) return;
+  typedef void (*ActionBoolFn)(void *target, uint8_t granted, void *method_ptr);
+  unsigned char *cb = (unsigned char *)callback;
+  ActionBoolFn invoke = *(ActionBoolFn *)(cb + 24);
+  void *method_ptr    = *(void **)(cb + 40);
+  void *target        = *(void **)(cb + 64);
+  if (invoke) invoke(target, 0, method_ptr);
+}
+
+static int nx_deny_runtime_permissions(uintptr_t ib) {
+  static const uint32_t expected[4] = {
+    0xa9bd5ffeu, 0xa90157f6u, 0xa9024ff4u, 0xd001c1b5u,
+  };
+  return nx_install_absolute_hook((uint32_t *)(ib + ACPC_RUNTIME_PERM_REQUEST),
+                                  expected, (uintptr_t)&nx_runtime_permission_deny);
+}
+
+/* Immediately return a ShareSaveErrorResult to ShareOnShare.OnProcess's callback
+ * (matching ShareFunction.Process's own catch handler) so tapping Share never locks. */
+static void nx_share_cancel(void *self, void *share_data, void *callback,
+                            const void *method) {
+  (void)self;
+  (void)share_data;
+  (void)method;
+  if (!callback) return;
+  typedef void *(*InitMetaFn)(void *);
+  typedef void *(*ObjNewFn)(void *);
+  typedef void (*ObjCtorFn)(void *, void *);
+  typedef void (*ActionObjFn)(void *target, void *arg, void *method_ptr);
+
+  void *raw_meta = *(void **)(g_il2cpp_base + ACPC_SHARE_ERR_META_SLOT);
+  void *klass = raw_meta
+      ? ((InitMetaFn)(g_il2cpp_base + ACPC_IL2CPP_INIT_META))(raw_meta)
+      : NULL;
+  unsigned char *res = klass
+      ? (unsigned char *)((ObjNewFn)(g_il2cpp_base + ACPC_IL2CPP_OBJ_NEW))(klass)
+      : NULL;
+  if (res) {
+    ((ObjCtorFn)(g_il2cpp_base + ACPC_SYSTEM_OBJ_CTOR))(res, NULL);
+    *(uint64_t *)(res + 16) = 0x0000000100000000ull; /* matches 0x11dea30: (0, 1) */
+    *(uint32_t *)(res + 24) = 0;
+  }
+  unsigned char *cb = (unsigned char *)callback;
+  ActionObjFn invoke = *(ActionObjFn *)(cb + 24);
+  void *method_ptr   = *(void **)(cb + 40);
+  void *target       = *(void **)(cb + 64);
+  if (invoke) invoke(target, res, method_ptr);
+}
+
+static int nx_cancel_native_share(uintptr_t ib) {
+  static const uint32_t expected[4] = {
+    0xa9bc67feu, 0xa9015ff8u, 0xa90257f6u, 0xa9034ff4u,
+  };
+  return nx_install_absolute_hook((uint32_t *)(ib + ACPC_SHARE_ON_PROCESS),
+                                  expected, (uintptr_t)&nx_share_cancel);
+}
+
+/* Mark Nintendo Account SDK OAuth wait as immediately canceled (sets both
+ * static_fields[100]=1 and [101]=1) so Link/Backup menus return cleanly instead
+ * of waiting forever for an Android Chrome Custom Tabs OAuth callback. */
+static int nx_cancel_nasdk_wait(uintptr_t ib) {
+  uint32_t *site = (uint32_t *)(ib + ACPC_NASDK_WAIT_FLAG_SITE);
+  const uint32_t expected = 0x52800029u; /* mov w9, #0x1 */
+  const uint32_t canceled = 0x52802029u; /* mov w9, #0x101 */
+  if (*site != expected) return 0;
+  return so_patch_code(site, &canceled, sizeof canceled) == 0;
 }
 
 static int nx_finish_dialog_loading(void *state_machine, const void *method) {
@@ -610,6 +714,7 @@ static void nx_clock_thread(void *arg) {
   (void)arg;
   static uint8_t clk_tls[BIONIC_TLS_SIZE] __attribute__((aligned(16)));
   install_bionic_tls(clk_tls);
+  gc_register_thread((unsigned long)pthread_self(), threadGetCurHandle());
   while (!g_clock_stop) {
     svcSleepThread(16666667ULL);
     if (g_vsync_mutex && g_vsync_condition && g_vsync_frame_counter &&
@@ -626,6 +731,7 @@ static void nx_clock_thread(void *arg) {
       mutexUnlock(&g_clock_lock);
     }
   }
+  gc_unregister_thread((unsigned long)pthread_self());
 }
 static int nx_start_clock_thread(void) {
   Result rc = threadCreate(&g_clock_thr, nx_clock_thread, NULL, NULL,
@@ -740,9 +846,17 @@ static void nx_release_tls_capacity(void) {
 
 #define SO_REGION_BYTES (192u * 1024 * 1024)
 
+static int nx_region_exceeds_limit(InfoType addr_id, InfoType size_id, u64 limit) {
+  u64 base = 0, sz = 0;
+  if (R_FAILED(svcGetInfo(&base, addr_id, CUR_PROCESS_HANDLE, 0))) return 0;
+  if (R_FAILED(svcGetInfo(&sz, size_id, CUR_PROCESS_HANDLE, 0))) sz = 0;
+  return base >= limit || sz > limit - base;
+}
+
 static void *oc_reserve_code_window(size_t want, size_t *out_size) {
   *out_size = 0;
-  const size_t align = MMAP_ARENA_ALIGN;
+  const size_t align = g_mmap_big_align;
+  const u64 address_limit = (u64)align << 12;
   const size_t minimum = (size_t)1024 * 1024 * 1024;
   size_t size = want & ~(align - 1);
 
@@ -751,8 +865,11 @@ static void *oc_reserve_code_window(size_t want, size_t *out_size) {
     virtmemLock();
     void *raw = virtmemFindCodeMemory(size + align, 0);
     uintptr_t aligned = raw ? ALIGN_MEM((uintptr_t)raw, align) : 0;
-    VirtmemReservation *rv = aligned
-      ? virtmemAddReservation((void *)aligned, size) : NULL;
+    VirtmemReservation *rv = NULL;
+    if (aligned && (u64)aligned < address_limit &&
+        (u64)size <= address_limit - (u64)aligned) {
+      rv = virtmemAddReservation((void *)aligned, size);
+    }
     virtmemUnlock();
     if (rv) {
       *out_size = size;
@@ -767,6 +884,15 @@ void __libnx_initheap(void) {
   void *addr;
   size_t size = 0;
   size_t mem_available = 0, mem_used = 0;
+  const u64 limit36 = 1ull << 36;
+  const u64 limit_granule36 = (u64)MMAP_ARENA_ALIGN_36 << 12; /* 256 GiB */
+
+  if (nx_region_exceeds_limit(InfoType_AslrRegionAddress, InfoType_AslrRegionSize, limit36) ||
+      nx_region_exceeds_limit(InfoType_StackRegionAddress, InfoType_StackRegionSize, limit36) ||
+      nx_region_exceeds_limit(InfoType_HeapRegionAddress, InfoType_HeapRegionSize, limit_granule36) ||
+      nx_region_exceeds_limit(InfoType_AliasRegionAddress, InfoType_AliasRegionSize, limit_granule36)) {
+    g_mmap_big_align = MMAP_ARENA_ALIGN_39;
+  }
 
   if (envHasHeapOverride()) {
     addr = envGetHeapOverrideAddr();
@@ -783,14 +909,19 @@ void __libnx_initheap(void) {
       diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
   }
 
+  if ((u64)(uintptr_t)addr + (u64)size > ((u64)g_mmap_big_align << 12)) {
+    g_mmap_big_align = MMAP_ARENA_ALIGN_39;
+  }
+  g_total_heap_bytes = size;
+
   size_t so_zone = SO_REGION_BYTES;
   if (so_zone > size / 2)
-    so_zone = size / 2;
+    so_zone = (size / 2) & ~(size_t)0xfff;
 
   extern char *fake_heap_start;
   extern char *fake_heap_end;
 
-  const size_t align = MMAP_ARENA_ALIGN;
+  const size_t align = g_mmap_big_align;
   uintptr_t heap_start = (uintptr_t)addr;
   uintptr_t heap_end = heap_start + size;
   uintptr_t aligned_end = heap_end & ~(uintptr_t)(align - 1);
@@ -801,15 +932,15 @@ void __libnx_initheap(void) {
     size_t aligned_size = aligned_end - heap_start;
     size_t reserved = so_zone + fixed_size + NEWLIB_HEAP_MIN;
     if (aligned_size > reserved)
-      pool_size = (aligned_size - reserved) & ~(align - 1);
+      pool_size = (aligned_size - reserved) & ~(size_t)(2u * 1024 * 1024 - 1);
   }
   if (pool_size > OC_POOL_TARGET) pool_size = OC_POOL_TARGET;
   if (pool_size < (size_t)1024 * 1024 * 1024)
     diagAbortWithResult(MAKERESULT(Module_Libnx, LibnxError_HeapAllocFailed));
 
-  uintptr_t pool_base = aligned_end - pool_size;
-  uintptr_t fixed_base = pool_base - fixed_size;
-  uintptr_t so_base = fixed_base - so_zone;
+  uintptr_t fixed_base = aligned_end - fixed_size;
+  uintptr_t pool_base  = fixed_base - pool_size;
+  uintptr_t so_base    = (pool_base - so_zone) & ~(uintptr_t)0xfff;
 
   fake_heap_start = (char *)heap_start;
   fake_heap_end = (char *)so_base;
@@ -827,8 +958,6 @@ static void check_syscalls(void) {
   if (!envIsSyscallHinted(0x73)) fatal_error("svcSetProcessMemoryPermission is unavailable.");
   if (!envIsSyscallHinted(0x74) || !envIsSyscallHinted(0x75))
     fatal_error("Writable code-patch aliases are unavailable.");
-  if (!envIsSyscallHinted(0x32) || !envIsSyscallHinted(0x33))
-    fatal_error("Managed GC requires svcSetThreadActivity/GetThreadContext3.");
   if (envGetOwnProcessHandle() == INVALID_HANDLE) fatal_error("Own process handle is unavailable.");
 }
 
@@ -887,27 +1016,40 @@ static void nx_pump_keyboard(void *env, void *thiz) {
 }
 
 static int nx_patch_unity_regions(uintptr_t ub) {
-  static const struct { uint32_t off, from, to; } P[] = {
-    {0x720d3c, 0x12be0009, 0x12bf8009}, {0x720d44, 0x92648d36, 0x92669536},
-    {0x7215dc, 0xd35cfc28, 0xd35afc28}, {0x7215e0, 0x52a20009, 0x52a08009},
-    {0x722f70, 0x52a20009, 0x52a08009}, {0x725240, 0xd35cfd29, 0xd35afd29},
-    {0x725244, 0x52a2000a, 0x52a0800a}, {0x7256ec, 0x12be000a, 0x12bf800a},
-    {0x7256f4, 0x92648d36, 0x92669536}, {0x727700, 0xd35cdc33, 0xd35ad433},
-    {0x727704, 0xd35cfd15, 0xd35afd15}, {0x727794, 0x52a20008, 0x52a08008},
-    {0x727ad0, 0xd35cfc28, 0xd35afc28}, {0x727ae0, 0x92646c28, 0x92667428},
-    {0x727ae8, 0xd35c9c2a, 0xd35a942a}, {0x727afc, 0xb25c6feb, 0xb25e77eb},
-    {0x727b00, 0xd35cdc29, 0xd35ad429}, {0x727b04, 0xf2a2000b, 0xf2a0800b},
-    {0x727b44, 0xcb0a7108, 0xcb0a6908}, {0x727b6c, 0xd35c9c29, 0xd35a9429},
-    {0x7298b0, 0xd35c9e89, 0xd35a9689},
+  static const struct { uint32_t off, from, bits36, bits39; } P[] = {
+    {0x720d3c, 0x12be0009, 0x12bf8009, 0x12bf0009},
+    {0x720d44, 0x92648d36, 0x92669536, 0x92659136},
+    {0x7215dc, 0xd35cfc28, 0xd35afc28, 0xd35bfc28},
+    {0x7215e0, 0x52a20009, 0x52a08009, 0x52a10009},
+    {0x722f70, 0x52a20009, 0x52a08009, 0x52a10009},
+    {0x725240, 0xd35cfd29, 0xd35afd29, 0xd35bfd29},
+    {0x725244, 0x52a2000a, 0x52a0800a, 0x52a1000a},
+    {0x7256ec, 0x12be000a, 0x12bf800a, 0x12bf000a},
+    {0x7256f4, 0x92648d36, 0x92669536, 0x92659136},
+    {0x727700, 0xd35cdc33, 0xd35ad433, 0xd35bd833},
+    {0x727704, 0xd35cfd15, 0xd35afd15, 0xd35bfd15},
+    {0x727794, 0x52a20008, 0x52a08008, 0x52a10008},
+    {0x727ad0, 0xd35cfc28, 0xd35afc28, 0xd35bfc28},
+    {0x727ae0, 0x92646c28, 0x92667428, 0x92657028},
+    {0x727ae8, 0xd35c9c2a, 0xd35a942a, 0xd35b982a},
+    {0x727afc, 0xb25c6feb, 0xb25e77eb, 0xb25d73eb},
+    {0x727b00, 0xd35cdc29, 0xd35ad429, 0xd35bd829},
+    {0x727b04, 0xf2a2000b, 0xf2a0800b, 0xf2a1000b},
+    {0x727b44, 0xcb0a7108, 0xcb0a6908, 0xcb0a6d08},
+    {0x727b6c, 0xd35c9c29, 0xd35a9429, 0xd35b9829},
+    {0x7298b0, 0xd35c9e89, 0xd35a9689, 0xd35b9a89},
   };
   const int N = (int)(sizeof P / sizeof P[0]);
   for (int i = 0; i < N; i++) {
     uint32_t cur = *(volatile uint32_t *)(ub + P[i].off);
     if (cur != P[i].from) return 0;
   }
-  for (int i = 0; i < N; i++)
-    if (so_patch_code((void *)(ub + P[i].off), &P[i].to, sizeof P[i].to) != 0)
+  const int use39 = (g_mmap_big_align == MMAP_ARENA_ALIGN_39);
+  for (int i = 0; i < N; i++) {
+    const uint32_t repl = use39 ? P[i].bits39 : P[i].bits36;
+    if (so_patch_code((void *)(ub + P[i].off), &repl, sizeof repl) != 0)
       return 0;
+  }
   return 1;
 }
 
@@ -1015,9 +1157,13 @@ static int nx_install_unity_ca_bundle(uintptr_t ub) {
 }
 
 int main(int argc, char *argv[]) {
+  __atomic_store_n(&g_boot_boost_active, 1, __ATOMIC_RELEASE);
+  cpu_boost(1);
   saltynx_start();
   atexit(saltynx_stop);
   (void)argc; (void)argv;
+  perf_init_handheld_460();
+  appletHook(&g_applet_hook, nx_applet_hook_cb, NULL);
 
   SocketInitConfig net_config = *socketGetDefaultInitConfig();
   net_config.num_bsd_sessions = 8;
@@ -1092,6 +1238,12 @@ int main(int argc, char *argv[]) {
     fatal_error("Could not bypass camera permission wait");
   if (!nx_disable_ar_entry((uintptr_t)il2cpp_mod.load_virtbase))
     fatal_error("Could not disable unsupported AR mode");
+  if (!nx_deny_runtime_permissions((uintptr_t)il2cpp_mod.load_virtbase))
+    fatal_error("Could not hook Android runtime permission helper");
+  if (!nx_cancel_native_share((uintptr_t)il2cpp_mod.load_virtbase))
+    fatal_error("Could not hook Android share dialog");
+  if (!nx_cancel_nasdk_wait((uintptr_t)il2cpp_mod.load_virtbase))
+    fatal_error("Could not hook Nintendo Account OAuth wait");
   if (!nx_force_local_asset_reachability((uintptr_t)il2cpp_mod.load_virtbase))
     fatal_error("Could not install packaged-asset reachability override");
   if (!nx_use_local_device_time((uintptr_t)il2cpp_mod.load_virtbase))
@@ -1124,6 +1276,7 @@ int main(int argc, char *argv[]) {
 
   static uint8_t main_tls[BIONIC_TLS_SIZE] __attribute__((aligned(16)));
   install_bionic_tls(main_tls);
+  gc_register_thread((unsigned long)pthread_self(), threadGetCurHandle());
 
   so_execute_init_array(&main_mod);
   so_execute_init_array(&unity_mod);
@@ -1178,12 +1331,20 @@ int main(int argc, char *argv[]) {
 
   {
     typedef void (*fn_set_mode)(int);
+    typedef void (*fn_void)(void);
     fn_set_mode il2cpp_gc_set_mode = (fn_set_mode)so_try_find_addr_rx(&il2cpp_mod, "il2cpp_gc_set_mode");
+    fn_void     il2cpp_gc_disable  = (fn_void)so_try_find_addr_rx(&il2cpp_mod, "il2cpp_gc_disable");
     if (il2cpp_gc_set_mode) il2cpp_gc_set_mode(1);
+    if (envIsSyscallHinted(0x32) && envIsSyscallHinted(0x33)) {
+      gc_install_reg_root_hook();
+    } else if (il2cpp_gc_disable) {
+      il2cpp_gc_disable();
+    }
     if (!nx_install_time_fix()) fatal_error("Could not install Unity frame clock");
   }
   if (!nx_start_clock_thread()) fatal_error("Could not start Unity frame clock");
 
+  int boot_frames = 0;
   for (;;) {
     if (!appletMainLoop()) break;
     android_native_update_mode();
@@ -1192,8 +1353,15 @@ int main(int argc, char *argv[]) {
     nx_pump_keyboard(fake_env, fake_unityplayer_thiz);
     int keep_running = Unity_nativeRender(fake_env, fake_unityplayer_thiz);
     if (!keep_running) break;
+    if (boot_frames < 30 && ++boot_frames == 30) {
+      __atomic_store_n(&g_boot_boost_active, 0, __ATOMIC_RELEASE);
+      cpu_boost(0);
+    }
   }
 
+  __atomic_store_n(&g_boot_boost_active, 0, __ATOMIC_RELEASE);
+  cpu_boost(0);
+  appletUnhook(&g_applet_hook);
   nx_stop_clock_thread();
   Unity_nativeApplicationUnload(fake_env, fake_unityplayer_thiz);
   Unity_nativeDone(fake_env, fake_unityplayer_thiz);

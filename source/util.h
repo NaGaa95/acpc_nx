@@ -16,6 +16,8 @@ int printf_fake(char *text, ...);
 #define BIONIC_TLS_SIZE 0x400
 #define BIONIC_TLS_TP_OFFSET 0x200
 void install_bionic_tls(void *buf);
+void perf_init_handheld_460(void);
+void cpu_boost(int on);
 
 static inline void* armGetTlsRw(void) {
   void* ret;

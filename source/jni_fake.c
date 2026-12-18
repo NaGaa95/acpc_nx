@@ -22,6 +22,7 @@
 #include "android_native_unity.h"
 #include "jni_unimpl.h"
 #include "libc_shim.h"   /* managed_path: device-less paths for managed code */
+#include "unity_jni.h"
 
 #define JNI_OK 0
 #define JNI_VERSION_1_6 0x00010006
@@ -44,56 +45,138 @@ typedef struct { uint32_t tag; int len; int elem_size; void *data; } FakePriArra
 typedef struct { uint32_t tag; char cls[96]; char name[64]; char sig[160]; } FakeID;
 typedef struct { uint32_t tag; char name[96]; } FakeClass;
 
-/* Local references follow PushLocalFrame/PopLocalFrame. */
-#define MAX_LOCALS 1048576
-#define MAX_FRAMES 64
-static void *locals[MAX_LOCALS];
-static int locals_top = 0;
-static int frames[MAX_FRAMES];
-static int frame_top = 0;
-static Mutex locals_lock;
+/* Per-thread local references + refcounted global references. */
+#define THREAD_LOCALS_INIT_CAP 256
+#define THREAD_LOCALS_MAX_CAP  65536
+#define MAX_FRAMES             64
 
-static void *reg_local(void *ref) {
-  if (ref) {
-    mutexLock(&locals_lock);
-    if (locals_top < MAX_LOCALS)
-      locals[locals_top++] = ref;
-    mutexUnlock(&locals_lock);
-  }
-  return ref;
-}
+typedef struct {
+  void **items;
+  int    top;
+  int    cap;
+  int    frames[MAX_FRAMES];
+  int    frame_top;
+} ThreadLocals;
+
+typedef struct {
+  void *ref;
+  int   count;
+} GlobalRefEntry;
+
+static pthread_key_t g_tls_locals_key;
+static int g_tls_locals_ready = 0;
+static Mutex locals_lock;
+static GlobalRefEntry *g_globals = NULL;
+static int g_globals_n = 0;
+static int g_globals_cap = 0;
 
 /* Intern repeated JNI strings outside the local-reference table. */
 #define MAX_ISTR 2048
 static FakeString istr_pool[MAX_ISTR];
 static int istr_count = 0;
 
-static void free_ref(void *ref) {
-  if (!ref)
-    return;
+static int is_freeable_ref(void *ref) {
+  if (!ref) return 0;
   if ((char *)ref >= (char *)istr_pool && (char *)ref < (char *)&istr_pool[MAX_ISTR])
-    return;  // interned string -- pooled, never freed
+    return 0;
+  uint32_t tag = *(uint32_t *)ref;
+  return tag == TAG_STRING || tag == TAG_PRIARR || tag == TAG_OBJARR ||
+         tag == TAG_OBJECT || tag == 0x554a4831u /* UJ_TAG */;
+}
+
+static void free_ref_now(void *ref) {
+  if (!is_freeable_ref(ref)) return;
   switch (*(uint32_t *)ref) {
     case TAG_STRING: { FakeString *s = ref; free(s->utf); free(s); break; }
     case TAG_PRIARR: { FakePriArray *a = ref; free(a->data); free(a); break; }
     case TAG_OBJARR: { FakeObjArray *a = ref; free(a->items); free(a); break; }
     case TAG_OBJECT: free(ref); break;
-    default: break; // TAG_ID / TAG_CLASS are pooled
+    case 0x554a4831u: unity_handle_free(ref); break;
+    default: break;
   }
 }
 
-static void delete_local(void *ref) {
-  if (!ref)
-    return;
+static int global_find_locked(void *ref) {
+  for (int i = 0; i < g_globals_n; i++)
+    if (g_globals[i].ref == ref) return i;
+  return -1;
+}
+
+static void maybe_free_ref_locked(void *ref) {
+  if (!is_freeable_ref(ref)) return;
+  if (global_find_locked(ref) >= 0) return;
+  free_ref_now(ref);
+}
+
+static void thread_locals_dtor(void *p) {
+  ThreadLocals *tl = (ThreadLocals *)p;
+  if (!tl) return;
   mutexLock(&locals_lock);
-  for (int i = locals_top - 1; i >= 0; i--) {
-    if (locals[i] == ref) {
-      locals[i] = locals[--locals_top];
-      free_ref(ref);
+  for (int i = 0; i < tl->top; i++)
+    maybe_free_ref_locked(tl->items[i]);
+  mutexUnlock(&locals_lock);
+  free(tl->items);
+  free(tl);
+}
+
+static ThreadLocals *get_thread_locals(int create) {
+  if (!g_tls_locals_ready) return NULL;
+  ThreadLocals *tl = (ThreadLocals *)pthread_getspecific(g_tls_locals_key);
+  if (!tl && create) {
+    tl = (ThreadLocals *)calloc(1, sizeof(*tl));
+    if (tl) {
+      tl->items = (void **)malloc(THREAD_LOCALS_INIT_CAP * sizeof(void *));
+      tl->cap = tl->items ? THREAD_LOCALS_INIT_CAP : 0;
+      pthread_setspecific(g_tls_locals_key, tl);
+    }
+  }
+  return tl;
+}
+
+static void tl_push(ThreadLocals *tl, void *ref) {
+  if (!tl || !ref) return;
+  if (tl->top >= tl->cap) {
+    int ncap = tl->cap ? tl->cap * 2 : THREAD_LOCALS_INIT_CAP;
+    if (ncap > THREAD_LOCALS_MAX_CAP) return;
+    void **ni = (void **)realloc(tl->items, (size_t)ncap * sizeof(void *));
+    if (!ni) return;
+    tl->items = ni;
+    tl->cap = ncap;
+  }
+  tl->items[tl->top++] = ref;
+}
+
+static void *reg_local(void *ref) {
+  if (ref && is_freeable_ref(ref)) {
+    ThreadLocals *tl = get_thread_locals(1);
+    tl_push(tl, ref);
+  }
+  return ref;
+}
+
+void *jni_reg_local(void *ref) {
+  return reg_local(ref);
+}
+
+static void delete_local(void *ref) {
+  if (!ref) return;
+  ThreadLocals *tl = get_thread_locals(0);
+  if (!tl) return;
+  int found = 0;
+  for (int i = tl->top - 1; i >= 0; i--) {
+    if (tl->items[i] == ref) {
+      tl->items[i] = tl->items[--tl->top];
+      found = 1;
       break;
     }
   }
-  mutexUnlock(&locals_lock);
+  if (found) {
+    for (int i = tl->top - 1; i >= 0; i--)
+      if (tl->items[i] == ref) return;
+    mutexLock(&locals_lock);
+    maybe_free_ref_locked(ref);
+    mutexUnlock(&locals_lock);
+  }
 }
 
 /* One pooled opaque object per class label. */
@@ -685,15 +768,51 @@ static void *j_NewObjectV(void *env, void *cls, void *mid, va_list va) {
 
 static void *j_NewGlobalRef(void *env, void *obj) {
   (void)env;
-  mutexLock(&locals_lock);
-  for (int i = locals_top - 1; i >= 0; i--)
-    if (locals[i] == obj) { locals[i] = locals[--locals_top]; break; }
-  mutexUnlock(&locals_lock);
+  if (obj && is_freeable_ref(obj)) {
+    mutexLock(&locals_lock);
+    int idx = global_find_locked(obj);
+    if (idx >= 0) {
+      g_globals[idx].count++;
+    } else {
+      if (g_globals_n >= g_globals_cap) {
+        int ncap = g_globals_cap ? g_globals_cap * 2 : 256;
+        GlobalRefEntry *ng = (GlobalRefEntry *)realloc(g_globals, (size_t)ncap * sizeof(*ng));
+        if (ng) { g_globals = ng; g_globals_cap = ncap; }
+      }
+      if (g_globals_n < g_globals_cap) {
+        g_globals[g_globals_n].ref = obj;
+        g_globals[g_globals_n].count = 1;
+        g_globals_n++;
+      }
+    }
+    mutexUnlock(&locals_lock);
+  }
   return obj;
 }
-static void j_DeleteGlobalRef(void *env, void *obj) { (void)env; free_ref(obj); }
+static void j_DeleteGlobalRef(void *env, void *obj) {
+  (void)env;
+  if (!obj || !is_freeable_ref(obj)) return;
+  int should_free = 0;
+  mutexLock(&locals_lock);
+  int idx = global_find_locked(obj);
+  if (idx >= 0) {
+    if (--g_globals[idx].count <= 0) {
+      g_globals[idx] = g_globals[--g_globals_n];
+      should_free = 1;
+    }
+  }
+  mutexUnlock(&locals_lock);
+  if (should_free) {
+    ThreadLocals *tl = get_thread_locals(0);
+    if (tl) {
+      for (int i = 0; i < tl->top; i++)
+        if (tl->items[i] == obj) return;
+    }
+    free_ref_now(obj);
+  }
+}
 static void j_DeleteLocalRef(void *env, void *obj) { (void)env; delete_local(obj); }
-static void *j_NewLocalRef(void *env, void *obj) { (void)env; return obj; }
+static void *j_NewLocalRef(void *env, void *obj) { (void)env; return reg_local(obj); }
 static juint j_IsSameObject(void *env, void *a, void *b) { (void)env; return a == b; }
 
 /* Exact input/boxed checks; opaque handles accept other casts. */
@@ -724,23 +843,35 @@ static juint j_EnsureLocalCapacity(void *env, int cap) { (void)env; (void)cap; r
 
 static juint j_PushLocalFrame(void *env, int cap) {
   (void)env; (void)cap;
-  mutexLock(&locals_lock);
-  if (frame_top < MAX_FRAMES)
-    frames[frame_top++] = locals_top;
-  mutexUnlock(&locals_lock);
+  ThreadLocals *tl = get_thread_locals(1);
+  if (tl && tl->frame_top < MAX_FRAMES)
+    tl->frames[tl->frame_top++] = tl->top;
   return 0;
 }
 static void *j_PopLocalFrame(void *env, void *result) {
   (void)env;
+  ThreadLocals *tl = get_thread_locals(0);
+  if (!tl) return result;
+  const int mark = tl->frame_top > 0 ? tl->frames[--tl->frame_top] : 0;
   mutexLock(&locals_lock);
-  const int mark = frame_top > 0 ? frames[--frame_top] : 0;
-  for (int i = mark; i < locals_top; i++)
-    if (locals[i] != result)
-      free_ref(locals[i]);
-  locals_top = mark;
-  if (result && locals_top < MAX_LOCALS)
-    locals[locals_top++] = result;
+  for (int i = mark; i < tl->top; i++) {
+    void *r = tl->items[i];
+    if (r == result) continue;
+    int dup = 0;
+    for (int j = 0; j < mark; j++) {
+      if (tl->items[j] == r) { dup = 1; break; }
+    }
+    if (!dup) {
+      for (int j = mark; j < i; j++) {
+        if (tl->items[j] == r) { dup = 1; break; }
+      }
+    }
+    if (!dup) maybe_free_ref_locked(r);
+  }
   mutexUnlock(&locals_lock);
+  tl->top = mark;
+  if (result && is_freeable_ref(result))
+    tl_push(tl, result);
   return result;
 }
 
@@ -1117,6 +1248,8 @@ void *fake_vm = &vm_table_ptr;
 
 void jni_init(void) {
   mutexInit(&locals_lock);
+  if (!g_tls_locals_ready && pthread_key_create(&g_tls_locals_key, thread_locals_dtor) == 0)
+    g_tls_locals_ready = 1;
 
   jni_fill_unimpl(env_table);
 

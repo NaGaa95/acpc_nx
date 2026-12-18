@@ -136,7 +136,7 @@ int __sprintf_chk_fake(char *s, int flag, size_t slen, const char *fmt, ...) {
 }
 
 int   __open_2_fake(const char *path, int flags) { return open_fake(path, flags); }
-long  __read_chk_fake(int fd, void *buf, size_t count, size_t buflen) { (void)buflen; return read(fd, buf, count); }
+long  __read_chk_fake(int fd, void *buf, size_t count, size_t buflen) { (void)buflen; return read_fake(fd, buf, count); }
 long  __pread_chk_fake(int fd, void *buf, size_t count, long off, size_t buflen) {
   (void)buflen;
   return pread_fake(fd, buf, count, off);
@@ -437,8 +437,16 @@ static void mkdir_parents(const char *filepath) {
   mkdir_p_dir(tmp);
 }
 
+static int is_offline_analytics_path(const char *p) {
+  if (!p) return 0;
+  if (strstr(p, "/Analytics/") != NULL) return 1;
+  size_t n = strlen(p);
+  return (n >= 10 && !strcmp(p + n - 10, "/Analytics"));
+}
+
 int mkdir_fake(const char *path, unsigned mode) {
   (void)mode;
+  if (is_offline_analytics_path(path)) { errno = EACCES; return -1; }
   if (!path || !*path) { errno = EINVAL; return -1; }
   mkdir_p_dir(path);
   int r = safe_mkdir(path);
@@ -446,36 +454,285 @@ int mkdir_fake(const char *path, unsigned mode) {
   return r;
 }
 
+extern size_t g_total_heap_bytes;
+
+/* Lock-free in-memory synthetic FDs for /dev/urandom, /proc, /sys, and an
+ * immutable-file RAM LRU cache for read-only assets/ files (eliminates SD
+ * temp-file writes and cuts Core 3 Horizon FS IPC stalls). */
+#define SYNTH_RAND_FD_BASE 0x40000100
+#define MAX_SYNTH_RANDS    8
+static volatile int g_synth_rand_used[MAX_SYNTH_RANDS];
+
+static int is_synth_rand(int fd) {
+  return fd >= SYNTH_RAND_FD_BASE && fd < SYNTH_RAND_FD_BASE + MAX_SYNTH_RANDS;
+}
+static int synth_rand_open(void) {
+  for (int i = 0; i < MAX_SYNTH_RANDS; i++)
+    if (__sync_bool_compare_and_swap(&g_synth_rand_used[i], 0, 1))
+      return SYNTH_RAND_FD_BASE + i;
+  return -1;
+}
+
+#define SYNTH_MEM_FD_BASE 0x40000200
+#define MAX_SYNTH_MEMS    16
+typedef struct {
+  volatile int used;
+  char  *data;
+  size_t len;
+  size_t pos;
+} SynthMemFd;
+static SynthMemFd g_synth_mems[MAX_SYNTH_MEMS];
+
+static int is_synth_mem(int fd) {
+  return fd >= SYNTH_MEM_FD_BASE && fd < SYNTH_MEM_FD_BASE + MAX_SYNTH_MEMS;
+}
+static int synth_mem_open_owned(char *data, size_t len) {
+  if (!data) return -1;
+  for (int i = 0; i < MAX_SYNTH_MEMS; i++) {
+    if (__sync_bool_compare_and_swap(&g_synth_mems[i].used, 0, 1)) {
+      g_synth_mems[i].data = data;
+      g_synth_mems[i].len  = len;
+      g_synth_mems[i].pos  = 0;
+      return SYNTH_MEM_FD_BASE + i;
+    }
+  }
+  free(data);
+  return -1;
+}
+
+#define SYNTH_FCACHE_FD_BASE 0x40000400
+#define MAX_SYNTH_FCACHE_FDS 64
+#define FCACHE_SLOTS         1024u
+#define FCACHE_MAX_FILE      (4u * 1024u * 1024u)
+
+typedef struct {
+  char     *path;
+  uint32_t  hash;
+  uint64_t  ino;
+  uint8_t  *data;
+  size_t    size;
+  uint64_t  stamp;
+  uint32_t  refs;
+} FCacheEntry;
+
+typedef struct {
+  volatile int used;
+  int          entry_idx;
+  size_t       pos;
+} FCacheVfd;
+
+static FCacheEntry g_fcache[FCACHE_SLOTS];
+static FCacheVfd   g_fcache_vfds[MAX_SYNTH_FCACHE_FDS];
+static size_t      g_fcache_bytes = 0;
+static size_t      g_fcache_budget = 0;
+static uint64_t    g_fcache_clock = 0;
+static Mutex       g_fcache_lock;
+
+static int is_synth_fcache(int fd) {
+  return fd >= SYNTH_FCACHE_FD_BASE && fd < SYNTH_FCACHE_FD_BASE + MAX_SYNTH_FCACHE_FDS;
+}
+
+static uint32_t fcache_fnv1a(const char *s) {
+  uint32_t h = 2166136261u;
+  for (; *s; s++) { h ^= (uint8_t)*s; h *= 16777619u; }
+  return h;
+}
+
+static int is_cacheable_immutable_path(const char *p) {
+  if (!p) return 0;
+  static const char prefix[] = GAME_HOME "/assets/";
+  return !strncmp(p, prefix, sizeof(prefix) - 1);
+}
+
+static int fcache_alloc_vfd(int entry_idx) {
+  for (int i = 0; i < MAX_SYNTH_FCACHE_FDS; i++) {
+    if (__sync_bool_compare_and_swap(&g_fcache_vfds[i].used, 0, 1)) {
+      g_fcache_vfds[i].entry_idx = entry_idx;
+      g_fcache_vfds[i].pos = 0;
+      return SYNTH_FCACHE_FD_BASE + i;
+    }
+  }
+  return -1;
+}
+
+static void fcache_evict_locked(size_t need_bytes) {
+  if (!g_fcache_budget) {
+    const size_t MB = 1024 * 1024;
+    g_fcache_budget = (g_total_heap_bytes >= (size_t)4608 * MB) ? (48u * MB) : (24u * MB);
+  }
+  while (g_fcache_bytes + need_bytes > g_fcache_budget) {
+    int victim = -1;
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0; i < FCACHE_SLOTS; i++) {
+      if (g_fcache[i].data && g_fcache[i].refs == 0 && g_fcache[i].stamp < oldest) {
+        oldest = g_fcache[i].stamp;
+        victim = (int)i;
+      }
+    }
+    if (victim < 0) break;
+    free(g_fcache[victim].data);
+    free(g_fcache[victim].path);
+    g_fcache_bytes -= g_fcache[victim].size;
+    memset(&g_fcache[victim], 0, sizeof(g_fcache[victim]));
+  }
+}
+
+static int fcache_try_open(const char *rpath, int *out_vfd) {
+  *out_vfd = -1;
+  uint32_t h = fcache_fnv1a(rpath);
+  mutexLock(&g_fcache_lock);
+  for (uint32_t i = 0; i < FCACHE_SLOTS; i++) {
+    FCacheEntry *e = &g_fcache[i];
+    if (e->data && e->hash == h && !strcmp(e->path, rpath)) {
+      e->refs++;
+      e->stamp = ++g_fcache_clock;
+      int vfd = fcache_alloc_vfd((int)i);
+      if (vfd < 0) e->refs--;
+      mutexUnlock(&g_fcache_lock);
+      if (vfd >= 0) { *out_vfd = vfd; return 1; }
+      return 0;
+    }
+  }
+  mutexUnlock(&g_fcache_lock);
+  return 0;
+}
+
+static int fcache_try_stat(const char *rpath, int64_t *out_size, uint64_t *out_ino) {
+  uint32_t h = fcache_fnv1a(rpath);
+  mutexLock(&g_fcache_lock);
+  for (uint32_t i = 0; i < FCACHE_SLOTS; i++) {
+    FCacheEntry *e = &g_fcache[i];
+    if (e->data && e->hash == h && !strcmp(e->path, rpath)) {
+      e->stamp = ++g_fcache_clock;
+      if (out_size) *out_size = (int64_t)e->size;
+      if (out_ino)  *out_ino  = e->ino;
+      mutexUnlock(&g_fcache_lock);
+      return 1;
+    }
+  }
+  mutexUnlock(&g_fcache_lock);
+  return 0;
+}
+
+static uint64_t path_ino(const char *path);
+
+static int fcache_insert_from_fd(const char *rpath, int real_fd, size_t fsz) {
+  if (fsz == 0 || fsz > FCACHE_MAX_FILE) return -1;
+  uint8_t *buf = (uint8_t *)malloc(fsz);
+  if (!buf) return -1;
+  size_t got = 0;
+  while (got < fsz) {
+    ssize_t r = read(real_fd, buf + got, fsz - got);
+    if (r <= 0) break;
+    got += (size_t)r;
+  }
+  if (got != fsz) {
+    free(buf);
+    lseek(real_fd, 0, SEEK_SET);
+    return -1;
+  }
+  uint32_t h = fcache_fnv1a(rpath);
+  mutexLock(&g_fcache_lock);
+  for (uint32_t i = 0; i < FCACHE_SLOTS; i++) {
+    FCacheEntry *e = &g_fcache[i];
+    if (e->data && e->hash == h && !strcmp(e->path, rpath)) {
+      free(buf);
+      e->refs++;
+      e->stamp = ++g_fcache_clock;
+      int vfd = fcache_alloc_vfd((int)i);
+      if (vfd < 0) e->refs--;
+      mutexUnlock(&g_fcache_lock);
+      return vfd;
+    }
+  }
+  fcache_evict_locked(fsz);
+  int slot = -1;
+  for (uint32_t i = 0; i < FCACHE_SLOTS; i++) {
+    if (!g_fcache[i].data) { slot = (int)i; break; }
+  }
+  if (slot < 0) {
+    uint64_t oldest = UINT64_MAX;
+    for (uint32_t i = 0; i < FCACHE_SLOTS; i++) {
+      if (g_fcache[i].refs == 0 && g_fcache[i].stamp < oldest) {
+        oldest = g_fcache[i].stamp;
+        slot = (int)i;
+      }
+    }
+    if (slot >= 0) {
+      free(g_fcache[slot].data);
+      free(g_fcache[slot].path);
+      g_fcache_bytes -= g_fcache[slot].size;
+      memset(&g_fcache[slot], 0, sizeof(g_fcache[slot]));
+    }
+  }
+  if (slot < 0 || g_fcache_bytes + fsz > g_fcache_budget) {
+    mutexUnlock(&g_fcache_lock);
+    free(buf);
+    lseek(real_fd, 0, SEEK_SET);
+    return -1;
+  }
+  char *pcopy = strdup(rpath);
+  if (!pcopy) {
+    mutexUnlock(&g_fcache_lock);
+    free(buf);
+    lseek(real_fd, 0, SEEK_SET);
+    return -1;
+  }
+  g_fcache[slot].path  = pcopy;
+  g_fcache[slot].hash  = h;
+  g_fcache[slot].ino   = path_ino(rpath);
+  g_fcache[slot].data  = buf;
+  g_fcache[slot].size  = fsz;
+  g_fcache[slot].stamp = ++g_fcache_clock;
+  g_fcache[slot].refs  = 1;
+  g_fcache_bytes += fsz;
+  int vfd = fcache_alloc_vfd(slot);
+  if (vfd < 0) g_fcache[slot].refs = 0;
+  mutexUnlock(&g_fcache_lock);
+  return vfd;
+}
+
 /* AArch64 off_t also services lseek64. */
 long z_lseek(int fd, long off, int whence) {
+  if (is_synth_rand(fd)) return 0;
+  if (is_synth_mem(fd)) {
+    SynthMemFd *m = &g_synth_mems[fd - SYNTH_MEM_FD_BASE];
+    long np = (whence == SEEK_SET) ? off : (whence == SEEK_CUR) ? (long)m->pos + off : (long)m->len + off;
+    if (np < 0) { errno = EINVAL; return -1; }
+    m->pos = (size_t)np;
+    return np;
+  }
+  if (is_synth_fcache(fd)) {
+    FCacheVfd *v = &g_fcache_vfds[fd - SYNTH_FCACHE_FD_BASE];
+    size_t fsz = g_fcache[v->entry_idx].size;
+    long np = (whence == SEEK_SET) ? off : (whence == SEEK_CUR) ? (long)v->pos + off : (long)fsz + off;
+    if (np < 0) { errno = EINVAL; return -1; }
+    v->pos = (size_t)np;
+    return np;
+  }
   return lseek(fd, off, whence);
 }
 
 static const char *synthetic_proc(const char *path);  /* defined below */
 
-/* Materialize synthetic /proc and /sys content as files. */
+/* Serve synthetic /proc and /sys content from RAM (no SD temp files). */
 static int synth_proc_open(const char *path) {
   if (!path) return -1;
   if (strncmp(path, "/proc/", 6) && strncmp(path, "/sys/", 5)) return -1;
-  static char buf[16384];
-  int len;
   if (!strcmp(path, "/proc/self/maps") || !strcmp(path, "/proc/self/smaps")) {
-    len = so_dump_maps(buf, sizeof buf);
-  } else {
-    const char *s = synthetic_proc(path);
-    if (!s) return -1;                                   // not /proc or /sys
-    len = (int)strlen(s);
-    if (len > (int)sizeof buf) len = (int)sizeof buf;
-    memcpy(buf, s, (size_t)len);
+    char *buf = (char *)malloc(16384);
+    if (!buf) return -1;
+    int len = so_dump_maps(buf, 16384);
+    if (len < 0) len = 0;
+    return synth_mem_open_owned(buf, (size_t)len);
   }
-  char safe[160]; size_t j = 0;
-  for (const char *p = path; *p && j < sizeof safe - 1; p++) safe[j++] = (*p == '/') ? '_' : *p;
-  safe[j] = '\0';
-  char tf[256];
-  snprintf(tf, sizeof tf, "%s/.synth%s", GAME_HOME, safe);
-  int wfd = open(tf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-  if (wfd >= 0) { if (write(wfd, buf, (size_t)len) < 0) { /* best effort */ } close(wfd); }
-  return open(tf, O_RDONLY);
+  const char *s = synthetic_proc(path);
+  if (!s) return -1;
+  size_t len = strlen(s);
+  char *copy = (char *)malloc(len + 1);
+  if (!copy) return -1;
+  memcpy(copy, s, len + 1);
+  return synth_mem_open_owned(copy, len);
 }
 
 /* Stable synthetic inodes when fsdev reports zero. */
@@ -492,27 +749,23 @@ static void fd_ino_clear(int fd) { if (fd >= 0 && fd < FD_INO_MAX) g_fd_ino[fd] 
 int open_fake(const char *path, int flags, ...) {
   int mode = 0666;
   if (flags & LINUX_O_CREAT) { va_list va; va_start(va, flags); mode = va_arg(va, int); va_end(va); }
+  if (is_offline_analytics_path(path)) { errno = EACCES; return -1; }
   const int cvt = convert_open_flags(flags);
   const int writing = (flags & 3) != 0 || (flags & LINUX_O_CREAT);
   if (!writing) {
-    /* Materialize randomGet output for /dev/random and /dev/urandom. */
-    if (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random")) {
-      static char rbuf[65536];
-      randomGet(rbuf, sizeof rbuf);
-      char tf[256];
-      snprintf(tf, sizeof tf, "%s/.synth_dev_random", GAME_HOME);
-      int wfd = open(tf, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-      if (wfd >= 0) { if (write(wfd, rbuf, sizeof rbuf) < 0) { /* best effort */ } close(wfd); }
-      int rfd = open(tf, O_RDONLY);
-      fd_ino_set(rfd, path);
-      return rfd;
-    }
+    if (!strcmp(path, "/dev/urandom") || !strcmp(path, "/dev/random"))
+      return synth_rand_open();
     int sfd = synth_proc_open(path);
-    if (sfd >= 0) { fd_ino_set(sfd, path); return sfd; }
+    if (sfd >= 0) return sfd;
   }
   char resolved[512];
   const char *io_path = resolve_game_path(path, resolved, sizeof resolved);
   if (!io_path) return -1;
+  if (!writing && is_cacheable_immutable_path(io_path)) {
+    int vfd = -1;
+    if (fcache_try_open(io_path, &vfd))
+      return vfd;
+  }
   int fd = open(io_path, cvt, mode);
   if (fd < 0 && writing) {
     /* Create missing save directories and retry. */
@@ -520,6 +773,17 @@ int open_fake(const char *path, int flags, ...) {
     fd = open(io_path, cvt, mode);
   }
   if (fd >= 0) {
+    if (!writing && is_cacheable_immutable_path(io_path)) {
+      struct stat st;
+      if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+          st.st_size > 0 && (size_t)st.st_size <= FCACHE_MAX_FILE) {
+        int vfd = fcache_insert_from_fd(io_path, fd, (size_t)st.st_size);
+        if (vfd >= 0) {
+          close(fd);
+          return vfd;
+        }
+      }
+    }
     fd_ino_set(fd, io_path);
   }
   return fd;
@@ -530,7 +794,11 @@ int openat_fake(int dirfd, const char *path, int flags, ...) {
   if (flags & LINUX_O_CREAT) { va_list va; va_start(va, flags); mode = va_arg(va, int); va_end(va); }
   return open_fake(path, flags, mode);
 }
-int unlinkat_fake(int dirfd, const char *path, int flags) { (void)dirfd; (void)flags; return unlink(path); }
+int unlinkat_fake(int dirfd, const char *path, int flags) {
+  (void)dirfd; (void)flags;
+  if (is_offline_analytics_path(path)) { errno = ENOENT; return -1; }
+  return unlink(path);
+}
 
 /* Bionic AArch64 stat layout. */
 
@@ -553,9 +821,23 @@ static void convert_stat(const struct stat *in, struct bionic_stat *out) {
 }
 
 int stat_fake(const char *path, struct bionic_stat *st) {
+  if (is_offline_analytics_path(path)) { errno = ENOENT; return -1; }
   char resolved[512];
   const char *io_path = resolve_game_path(path, resolved, sizeof resolved);
   if (!io_path) return -1;
+  if (is_cacheable_immutable_path(io_path)) {
+    int64_t csz = 0; uint64_t cino = 0;
+    if (fcache_try_stat(io_path, &csz, &cino)) {
+      memset(st, 0, sizeof(*st));
+      st->st_ino = cino;
+      st->st_mode = S_IFREG | 0444;
+      st->st_nlink = 1;
+      st->st_size = csz;
+      st->st_blksize = 4096;
+      st->st_blocks = (csz + 511) / 512;
+      return 0;
+    }
+  }
   struct stat real; int r = stat(io_path, &real);
   if (r == 0) {
     convert_stat(&real, st);
@@ -564,6 +846,34 @@ int stat_fake(const char *path, struct bionic_stat *st) {
   return r;
 }
 int fstat_fake(int fd, struct bionic_stat *st) {
+  if (is_synth_fcache(fd)) {
+    FCacheVfd *v = &g_fcache_vfds[fd - SYNTH_FCACHE_FD_BASE];
+    FCacheEntry *e = &g_fcache[v->entry_idx];
+    memset(st, 0, sizeof(*st));
+    st->st_ino = e->ino;
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_size = (int64_t)e->size;
+    st->st_blksize = 4096;
+    st->st_blocks = (int64_t)((e->size + 511) / 512);
+    return 0;
+  }
+  if (is_synth_mem(fd)) {
+    SynthMemFd *m = &g_synth_mems[fd - SYNTH_MEM_FD_BASE];
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFREG | 0444;
+    st->st_nlink = 1;
+    st->st_size = (int64_t)m->len;
+    st->st_blksize = 4096;
+    return 0;
+  }
+  if (is_synth_rand(fd)) {
+    memset(st, 0, sizeof(*st));
+    st->st_mode = S_IFCHR | 0666;
+    st->st_nlink = 1;
+    st->st_blksize = 4096;
+    return 0;
+  }
   struct stat real; const int r = fstat(fd, &real);
   if (r == 0) {
     convert_stat(&real, st);
@@ -578,9 +888,12 @@ int lstat_fake(const char *path, struct bionic_stat *st) { return stat_fake(path
 
 int access_fake(const char *path, int mode) {
   (void)mode;
+  if (is_offline_analytics_path(path)) { errno = ENOENT; return -1; }
   char resolved[512];
   const char *io_path = resolve_game_path(path, resolved, sizeof resolved);
   if (!io_path) return -1;
+  if (is_cacheable_immutable_path(io_path) && fcache_try_stat(io_path, NULL, NULL))
+    return 0;
   struct stat st;
   int r = stat(io_path, &st) == 0 ? 0 : -1;
   return r;
@@ -656,15 +969,17 @@ int posix_memalign_fake(void **out, size_t align, size_t size) {
 /* Page-granular arena supporting Unity's partial unmaps. */
 extern void  *g_mmap_arena_base;   // set by __libnx_initheap (main.c)
 extern size_t g_mmap_arena_size;
+extern size_t g_mmap_big_align;
 
 #define BIONIC_MAP_FIXED     0x10
 #define BIONIC_MAP_ANONYMOUS 0x20
 #define MMAP_PAGE       0x1000u
-#define MMAP_BIG_ALIGN  MMAP_ARENA_ALIGN
-#define MMAP_BIG_THRESH ((size_t)64 * 1024 * 1024)
+#define MMAP_BIG_ALIGN  g_mmap_big_align
+#define MMAP_BIG_THRESH g_mmap_big_align
 #define MMAP_SPARSE_COMMIT_THRESH ((size_t)1 * 1024 * 1024)
 #define BIONIC_PROT_NONE 0x0
 #define BIONIC_PROT_WRITE 0x2
+#define BIONIC_ETIMEDOUT 110
 
 static uint8_t *mmap_arena;    // aligned usable base (published last)
 static size_t   mmap_usable;   // usable bytes
@@ -825,7 +1140,12 @@ static void oc_commit_locked(void *addr, size_t len) {
         if (oc_pool_bump + chunk > oc_pool_pages) chunk = oc_pool_pages - oc_pool_bump;
         src0 = oc_pool_bump;
       } else if (oc_pool_freehead != OC_NOSRC) {
+        /* Coalesce contiguous ascending runs from the recycled free-list into
+         * one SVC pair instead of thrashing 4 KiB pages one by one. */
         chunk = 1; src0 = oc_pool_freehead;
+        while (chunk < run - done && src0 + chunk < oc_pool_pages &&
+               oc_pool_next[src0 + chunk - 1] == src0 + chunk)
+          chunk++;
       } else {
         oc_pool_exhausted(run - done);
       }
@@ -880,8 +1200,8 @@ static void oc_commit_locked(void *addr, size_t len) {
       if (from_bump) {
         oc_pool_bump += chunk;
       } else {
-        oc_pool_freehead = oc_pool_next[src0];
-        oc_pool_free_count--;
+        oc_pool_freehead = oc_pool_next[src0 + chunk - 1];
+        oc_pool_free_count -= chunk;
       }
       memset(dst, 0, chunk * MMAP_PAGE);   // committed anon must read as zero
       for (size_t k = 0; k < chunk; k++) {
@@ -910,7 +1230,8 @@ static void oc_decommit_locked(void *addr, size_t len) {
     void *dst = oc_base + i * MMAP_PAGE;
     void *src = oc_pool + (size_t)oc_srcpg[i] * MMAP_PAGE;
     if (R_SUCCEEDED(oc_unmap_pages(dst, src, run * MMAP_PAGE))) {
-      for (size_t k = 0; k < run; k++) {
+      /* Push in reverse so contiguous runs stay linked in ascending order. */
+      for (size_t k = run; k-- > 0; ) {
         uint32_t s = oc_srcpg[i + k];
         oc_pool_next[s] = oc_pool_freehead; oc_pool_freehead = s;
         oc_pool_free_count++;
@@ -1002,10 +1323,12 @@ static void mmap_arena_free(void *addr, size_t len) {
   if (off >= mmap_usable) return;
   size_t first = off / MMAP_PAGE;
   size_t cnt   = (len + MMAP_PAGE - 1) / MMAP_PAGE;
+  gc_crit_enter();
   mutexLock(&g_mmap_lock);
   for (size_t k = 0; k < cnt && first + k < mmap_pages; k++)
     mmap_used[first + k] = 0;
   mutexUnlock(&g_mmap_lock);
+  gc_crit_exit();
 }
 
 /* Heap-backed mappings used when the fixed arenas are full. */
@@ -1040,6 +1363,7 @@ static void *mmap_fallback(size_t length, int flags, int fd, long offset) {
     mmap_fill_file(q, length, fd, offset);
   }
   int tracked = 0;
+  gc_crit_enter();
   mutexLock(&g_fb_lock);
   if (g_fb_n < MMAP_FALLBACK_MAX) {
     g_fb[g_fb_n].ptr = q;
@@ -1048,6 +1372,7 @@ static void *mmap_fallback(size_t length, int flags, int fd, long offset) {
     tracked = 1;
   }
   mutexUnlock(&g_fb_lock);
+  gc_crit_exit();
   if (!tracked) {
     free(q);
     errno = ENOMEM;
@@ -1067,6 +1392,7 @@ static void *mmap_sparse_file(size_t length, int fd, long offset) {
   void *p = NULL;
   size_t reserved = 0;
   const size_t need = (length + MMAP_PAGE - 1) / MMAP_PAGE;
+  gc_crit_enter();
   mutexLock(&g_mmap_lock);
   if (need <= oc_pool_available_locked()) {
     p = oc_alloc_locked(length, &reserved);
@@ -1077,6 +1403,7 @@ static void *mmap_sparse_file(size_t length, int fd, long offset) {
     if (p) oc_commit_locked(p, length);
   }
   mutexUnlock(&g_mmap_lock);
+  gc_crit_exit();
 
   if (p) mmap_fill_file(p, length, fd, offset);
   return p;
@@ -1084,16 +1411,19 @@ static void *mmap_sparse_file(size_t length, int fd, long offset) {
 
 /* Free a tracked heap-backed mapping. */
 static int mmap_fallback_free(void *addr) {
+  gc_crit_enter();
   mutexLock(&g_fb_lock);
   for (int i = 0; i < g_fb_n; i++) {
     if (g_fb[i].ptr == addr) {
       free(addr);
       g_fb[i] = g_fb[--g_fb_n];
       mutexUnlock(&g_fb_lock);
+      gc_crit_exit();
       return 1;
     }
   }
   mutexUnlock(&g_fb_lock);
+  gc_crit_exit();
   return 0;
 }
 
@@ -1110,6 +1440,7 @@ static int mmap_remap_fixed_existing(void *addr, size_t length, int prot, int fl
     size_t first = ((uint8_t *)addr - oc_base) / MMAP_PAGE;
     if (first + pages <= oc_pages) {
       int valid = 1;
+      gc_crit_enter();
       mutexLock(&g_mmap_lock);
       for (size_t i = 0; i < pages; i++)
         if (!oc_used[first + i]) { valid = 0; break; }
@@ -1118,6 +1449,7 @@ static int mmap_remap_fixed_existing(void *addr, size_t length, int prot, int fl
         else                          oc_commit_locked(addr, length);
       }
       mutexUnlock(&g_mmap_lock);
+      gc_crit_exit();
       if (valid) return 1;
     }
   }
@@ -1127,17 +1459,20 @@ static int mmap_remap_fixed_existing(void *addr, size_t length, int prot, int fl
     size_t first = off / MMAP_PAGE;
     if (off < mmap_usable && first + pages <= mmap_pages) {
       int valid = 1;
+      gc_crit_enter();
       mutexLock(&g_mmap_lock);
       for (size_t i = 0; i < pages; i++)
         if (!mmap_used[first + i]) { valid = 0; break; }
       if (valid) memset(addr, 0, pages * MMAP_PAGE);
       mutexUnlock(&g_mmap_lock);
+      gc_crit_exit();
       if (valid) return 1;
     }
   }
 
   /* Heap-backed mappings stay in place and are cleared. */
   int fallback = 0;
+  gc_crit_enter();
   mutexLock(&g_fb_lock);
   for (int i = 0; i < g_fb_n; i++) {
     uintptr_t b = (uintptr_t)g_fb[i].ptr;
@@ -1147,6 +1482,7 @@ static int mmap_remap_fixed_existing(void *addr, size_t length, int prot, int fl
     }
   }
   mutexUnlock(&g_fb_lock);
+  gc_crit_exit();
   if (fallback) {
     memset(addr, 0, pages * MMAP_PAGE);
     return 1;
@@ -1172,6 +1508,7 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
   if (oc_pages && (sparse_reservation || sparse_committed)) {
     size_t ocres = 0;
     void *op = NULL;
+    gc_crit_enter();
     mutexLock(&g_mmap_lock);
     size_t need = (length + MMAP_PAGE - 1) / MMAP_PAGE;
     if (sparse_reservation || need <= oc_pool_available_locked()) {
@@ -1179,14 +1516,17 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
       if (op && sparse_committed) oc_commit_locked(op, length);
     }
     mutexUnlock(&g_mmap_lock);
+    gc_crit_exit();
     if (op) return op;
   }
 
   size_t reserved = 0;
+  gc_crit_enter();
   mutexLock(&g_mmap_lock);
   mmap_arena_init_locked();
   void *p = mmap_arena_alloc_locked(length, &reserved);
   mutexUnlock(&g_mmap_lock);
+  gc_crit_exit();
   /* File mappings require the full requested reservation. */
   if (p && !(flags & BIONIC_MAP_ANONYMOUS) && fd >= 0 && reserved < length) {
     mmap_arena_free(p, length);
@@ -1219,9 +1559,11 @@ void *mmap_fake(void *addr, size_t length, int prot, int flags, int fd, long off
 int munmap_fake(void *addr, size_t length) {
   if (mmap_fallback_free(addr)) return 0;
   if (oc_contains(addr)) {
+    gc_crit_enter();
     mutexLock(&g_mmap_lock);
     oc_free_locked(addr, length);
     mutexUnlock(&g_mmap_lock);
+    gc_crit_exit();
     return 0;
   }
   mmap_arena_free(addr, length);
@@ -1230,10 +1572,12 @@ int munmap_fake(void *addr, size_t length) {
 
 int mprotect_fake(void *addr, size_t len, int prot) {
   if (oc_contains(addr)) {
+    gc_crit_enter();
     mutexLock(&g_mmap_lock);
     if (prot == BIONIC_PROT_NONE) oc_decommit_locked(addr, len);
     else                          oc_commit_locked(addr, len);
     mutexUnlock(&g_mmap_lock);
+    gc_crit_exit();
     return 0;
   }
   return 0;
@@ -1312,12 +1656,54 @@ static const char *synthetic_proc(const char *path) {
   return NULL;
 }
 
+/* Track synthetic fmemopen buffers so fclose_fake frees them cleanly. */
+#define SYNTH_MEM_SLOTS 64
+static struct { FILE *file; void *buf; } g_synth_mem[SYNTH_MEM_SLOTS];
+static Mutex g_synth_mem_lock;
+
+static int synth_mem_add(FILE *f, void *buf) {
+  mutexLock(&g_synth_mem_lock);
+  for (int i = 0; i < SYNTH_MEM_SLOTS; i++) {
+    if (!g_synth_mem[i].file) {
+      g_synth_mem[i].file = f;
+      g_synth_mem[i].buf = buf;
+      mutexUnlock(&g_synth_mem_lock);
+      return 1;
+    }
+  }
+  mutexUnlock(&g_synth_mem_lock);
+  return 0;
+}
+
+static void synth_mem_free(FILE *f) {
+  void *buf = NULL;
+  mutexLock(&g_synth_mem_lock);
+  for (int i = 0; i < SYNTH_MEM_SLOTS; i++) {
+    if (g_synth_mem[i].file == f) {
+      buf = g_synth_mem[i].buf;
+      g_synth_mem[i].file = NULL;
+      g_synth_mem[i].buf = NULL;
+      break;
+    }
+  }
+  mutexUnlock(&g_synth_mem_lock);
+  free(buf);
+}
+
 /* Buffer large archive reads. */
 FILE *fopen_fake(const char *path, const char *mode) {
+  if (is_offline_analytics_path(path)) { errno = EACCES; return NULL; }
   const char *synth = synthetic_proc(path);
   if (synth) {
     size_t n = strlen(synth);
-    return fmemopen((void *)strdup(synth), n ? n : 1, "r");
+    char *copy = strdup(synth);
+    FILE *f = copy ? fmemopen(copy, n ? n : 1, "r") : NULL;
+    if (!f || !synth_mem_add(f, copy)) {
+      if (f) fclose(f);
+      free(copy);
+      return NULL;
+    }
+    return f;
   }
   char resolved[512];
   const char *io_path = resolve_game_path(path, resolved, sizeof resolved);
@@ -1355,7 +1741,12 @@ size_t fread_fake(void *ptr, size_t size, size_t n, FILE *f) {
 int fputc_fake(int c, FILE *f) { if (is_fake_file(f)) return c; return fputc(c, f); }
 int fputs_fake(const char *s, FILE *f) { if (is_fake_file(f)) return 0; return fputs(s, f); }
 int fflush_fake(FILE *f) { if (is_fake_file(f) || f == NULL) return 0; return fflush(f); }
-int fclose_fake(FILE *f) { if (is_fake_file(f)) return 0; return fclose(f); }
+int fclose_fake(FILE *f) {
+  if (is_fake_file(f)) return 0;
+  int r = fclose(f);
+  synth_mem_free(f);
+  return r;
+}
 int ferror_fake(FILE *f) { if (is_fake_file(f)) return 0; return ferror(f); }
 int feof_fake(FILE *f) { if (is_fake_file(f)) return 1; return feof(f); }
 int fileno_fake(FILE *f) { if (is_fake_file(f)) return ((const uint8_t *)f - &fake_sF[0][0]) / 0x100; return fileno(f); }
@@ -1384,6 +1775,27 @@ void regular_file_io_unlock(void) { mutexUnlock(&g_regular_file_io_lock); }
 
 long pread_fake(int fd, void *buf, size_t count, long offset) {
   if (count == 0) return 0;
+  if (is_synth_rand(fd)) {
+    randomGet(buf, count);
+    return (long)count;
+  }
+  if (is_synth_mem(fd)) {
+    SynthMemFd *m = &g_synth_mems[fd - SYNTH_MEM_FD_BASE];
+    if (offset < 0 || (size_t)offset >= m->len) return 0;
+    size_t avail = m->len - (size_t)offset;
+    size_t n = count < avail ? count : avail;
+    memcpy(buf, m->data + offset, n);
+    return (long)n;
+  }
+  if (is_synth_fcache(fd)) {
+    FCacheVfd *v = &g_fcache_vfds[fd - SYNTH_FCACHE_FD_BASE];
+    FCacheEntry *e = &g_fcache[v->entry_idx];
+    if (offset < 0 || (size_t)offset >= e->size) return 0;
+    size_t avail = e->size - (size_t)offset;
+    size_t n = count < avail ? count : avail;
+    memcpy(buf, e->data + offset, n);
+    return (long)n;
+  }
 
   size_t total = 0;
   int failure_errno = 0;
@@ -1416,6 +1828,29 @@ long pread_fake(int fd, void *buf, size_t count, long offset) {
 }
 
 long read_fake(int fd, void *buf, size_t count) {
+  if (is_synth_rand(fd)) {
+    if (count > 0) randomGet(buf, count);
+    return (long)count;
+  }
+  if (is_synth_mem(fd)) {
+    SynthMemFd *m = &g_synth_mems[fd - SYNTH_MEM_FD_BASE];
+    if (m->pos >= m->len) return 0;
+    size_t avail = m->len - m->pos;
+    size_t n = count < avail ? count : avail;
+    memcpy(buf, m->data + m->pos, n);
+    m->pos += n;
+    return (long)n;
+  }
+  if (is_synth_fcache(fd)) {
+    FCacheVfd *v = &g_fcache_vfds[fd - SYNTH_FCACHE_FD_BASE];
+    FCacheEntry *e = &g_fcache[v->entry_idx];
+    if (v->pos >= e->size) return 0;
+    size_t avail = e->size - v->pos;
+    size_t n = count < avail ? count : avail;
+    memcpy(buf, e->data + v->pos, n);
+    v->pos += n;
+    return (long)n;
+  }
   if (fakefd_is_fake(fd)) return fakefd_read(fd, buf, count);
   /* Socket reads must return the bytes currently available; waiting to fill a
    * caller's whole buffer can deadlock Unity's network worker. */
@@ -1471,6 +1906,29 @@ long write_fake(int fd, const void *buf, size_t count) {
   return (long)total;
 }
 int close_fake(int fd) {
+  if (is_synth_rand(fd)) {
+    __atomic_store_n(&g_synth_rand_used[fd - SYNTH_RAND_FD_BASE], 0, __ATOMIC_RELEASE);
+    return 0;
+  }
+  if (is_synth_mem(fd)) {
+    SynthMemFd *m = &g_synth_mems[fd - SYNTH_MEM_FD_BASE];
+    free(m->data);
+    m->data = NULL;
+    m->len = 0;
+    m->pos = 0;
+    __atomic_store_n(&m->used, 0, __ATOMIC_RELEASE);
+    return 0;
+  }
+  if (is_synth_fcache(fd)) {
+    FCacheVfd *v = &g_fcache_vfds[fd - SYNTH_FCACHE_FD_BASE];
+    int eidx = v->entry_idx;
+    __atomic_store_n(&v->used, 0, __ATOMIC_RELEASE);
+    mutexLock(&g_fcache_lock);
+    if (eidx >= 0 && (uint32_t)eidx < FCACHE_SLOTS && g_fcache[eidx].refs > 0)
+      g_fcache[eidx].refs--;
+    mutexUnlock(&g_fcache_lock);
+    return 0;
+  }
   int network_fd = nx_net_fd_is_tracked(fd);
   fd_ino_clear(fd);
   nx_net_fd_set_tracked(fd, 0);
@@ -2085,7 +2543,7 @@ int sem_wait_fake(void **s) {
 }
 int sem_trywait_fake(void **s) { if (s && *s && semaphoreTryWait(&((FakeSem *)*s)->sem)) return 0; errno = EAGAIN; return -1; }
 int sem_getvalue_fake(void **s, int *val) { if (s && *s) *val = (int)((FakeSem *)*s)->sem.count; else *val = 0; return 0; }
-/* Poll libnx semaphores for timed waits. */
+/* Poll libnx semaphores for timed waits; return bionic ETIMEDOUT (110). */
 int sem_timedwait_fake(void **s, const struct timespec *abs) {
   if (!abs) { errno = EINVAL; return -1; }
   for (;;) {
@@ -2094,21 +2552,92 @@ int sem_timedwait_fake(void **s, const struct timespec *abs) {
     clock_gettime(CLOCK_REALTIME, &now);
     if (now.tv_sec > abs->tv_sec ||
         (now.tv_sec == abs->tv_sec && now.tv_nsec >= abs->tv_nsec)) break;
-    svcSleepThread(1000000ull);
+    svcSleepThread(100000ull);
   }
-  errno = ETIMEDOUT;
+  errno = BIONIC_ETIMEDOUT;
   return -1;
 }
 
-/* Boehm stop-the-world bridge using libnx thread context APIs. */
+/* Hardened Boehm stop-the-world bridge using lock-free thread registry,
+ * allocator critical-section guard, and GC_push_other_roots register scanning. */
 uintptr_t g_il2cpp_base = 0;
 
-#define GC_RETRY_SIGNALS_OFF 0x61803b0
-#define GC_SUSPEND_SIG_OFF 0x61803b4
-#define GC_RESTART_SIG_OFF 0x61803b8
-#define GC_STOP_COUNT_OFF  0x63aca70
-#define GC_ACK_SEM_OFF     0x63aca80
-#define GC_THREADS_OFF     0x63acaa0
+#define GC_RETRY_SIGNALS_OFF    0x61803b0
+#define GC_SUSPEND_SIG_OFF      0x61803b4
+#define GC_RESTART_SIG_OFF      0x61803b8
+#define GC_STOP_COUNT_OFF       0x63aca70
+#define GC_ACK_SEM_OFF          0x63aca80
+#define GC_THREADS_OFF          0x63acaa0
+#define GC_PUSH_OTHER_ROOTS_OFF 0x6180390
+#define GC_PUSH_ALL_EAGER_OFF   0x28abcd8
+
+#define GC_MAX_THREADS 256
+
+typedef struct {
+  unsigned long tid;
+  Handle        handle;
+  int           in_crit;
+  int           stopped;
+} GcThreadSlot;
+
+static GcThreadSlot g_gc_threads[GC_MAX_THREADS];
+static uint64_t     g_gc_saved_regs[GC_MAX_THREADS][32];
+static volatile int g_gc_world_stopped;
+
+static int gc_find_slot(unsigned long tid) {
+  if (tid <= 1) return -1;
+  for (int i = 0; i < GC_MAX_THREADS; i++) {
+    if (__atomic_load_n(&g_gc_threads[i].tid, __ATOMIC_ACQUIRE) == tid)
+      return i;
+  }
+  return -1;
+}
+
+void gc_register_thread(unsigned long tid, uint32_t handle) {
+  if (tid <= 1 || !handle) return;
+  for (int i = 0; i < GC_MAX_THREADS; i++) {
+    if (__atomic_load_n(&g_gc_threads[i].tid, __ATOMIC_ACQUIRE) == tid) {
+      __atomic_store_n(&g_gc_threads[i].handle, (Handle)handle, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gc_threads[i].in_crit, 0, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gc_threads[i].stopped, 0, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+  for (int i = 0; i < GC_MAX_THREADS; i++) {
+    unsigned long zero = 0;
+    if (__atomic_compare_exchange_n(&g_gc_threads[i].tid, &zero, 1ul, 0,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      memset(g_gc_saved_regs[i], 0, sizeof(g_gc_saved_regs[i]));
+      __atomic_store_n(&g_gc_threads[i].in_crit, 0, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gc_threads[i].stopped, 0, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gc_threads[i].handle, (Handle)handle, __ATOMIC_RELEASE);
+      __atomic_store_n(&g_gc_threads[i].tid, tid, __ATOMIC_RELEASE);
+      return;
+    }
+  }
+}
+
+void gc_unregister_thread(unsigned long tid) {
+  int slot = gc_find_slot(tid);
+  if (slot < 0) return;
+  __atomic_store_n(&g_gc_threads[slot].handle, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_gc_threads[slot].stopped, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_gc_threads[slot].in_crit, 0, __ATOMIC_RELEASE);
+  memset(g_gc_saved_regs[slot], 0, sizeof(g_gc_saved_regs[slot]));
+  __atomic_store_n(&g_gc_threads[slot].tid, 0, __ATOMIC_RELEASE);
+}
+
+void gc_crit_enter(void) {
+  int slot = gc_find_slot((unsigned long)pthread_self());
+  if (slot >= 0)
+    __atomic_add_fetch(&g_gc_threads[slot].in_crit, 1, __ATOMIC_ACQ_REL);
+}
+
+void gc_crit_exit(void) {
+  int slot = gc_find_slot((unsigned long)pthread_self());
+  if (slot >= 0)
+    __atomic_sub_fetch(&g_gc_threads[slot].in_crit, 1, __ATOMIC_ACQ_REL);
+}
 
 typedef struct NxGcThread {
   struct NxGcThread *next;
@@ -2134,69 +2663,130 @@ static NxGcThread *nx_gc_find_thread(pthread_t id) {
   return NULL;
 }
 
-/* Spill register roots into the target stack for Boehm's scan. */
-static int nx_gc_pause_and_capture(pthread_t id, NxGcThread *gc_thread) {
-  Thread *thread = (Thread *)id;
-  Result rc = threadPause(thread);
-  if (R_FAILED(rc)) return ESRCH;
+typedef void (*gc_void_fn_t)(void);
+typedef void (*gc_push_all_eager_fn_t)(void *bottom, void *top);
+static gc_void_fn_t g_prev_push_other_roots;
 
-  ThreadContext ctx;
-  memset(&ctx, 0, sizeof(ctx));
-  rc = threadDumpContext(&ctx, thread);
-  if (R_FAILED(rc) || !threadContextIsAArch64(&ctx) || ctx.sp < 0x200) {
-    threadResume(thread);
-    return ESRCH;
+static void nx_gc_push_saved_regs(void) {
+  if (g_prev_push_other_roots) g_prev_push_other_roots();
+  if (!g_il2cpp_base) return;
+  gc_push_all_eager_fn_t push_eager =
+      (gc_push_all_eager_fn_t)(g_il2cpp_base + GC_PUSH_ALL_EAGER_OFF);
+  for (int i = 0; i < GC_MAX_THREADS; i++) {
+    if (__atomic_load_n(&g_gc_threads[i].stopped, __ATOMIC_ACQUIRE)) {
+      push_eager(&g_gc_saved_regs[i][0], &g_gc_saved_regs[i][32]);
+    }
   }
+}
 
-  enum { ROOT_WORDS = 34 };
-  uintptr_t roots_addr = (ctx.sp - ROOT_WORDS * sizeof(uint64_t)) & ~(uintptr_t)0xf;
-  MemoryInfo mi; u32 pi;
-  if (R_FAILED(svcQueryMemory(&mi, &pi, roots_addr)) ||
-      (mi.perm & Perm_W) == 0 || roots_addr < (uintptr_t)mi.addr ||
-      ctx.sp > (uintptr_t)mi.addr + (uintptr_t)mi.size) {
-    threadResume(thread);
-    return ESRCH;
+void gc_install_reg_root_hook(void) {
+  if (!g_il2cpp_base) return;
+  gc_void_fn_t *slot = (gc_void_fn_t *)(g_il2cpp_base + GC_PUSH_OTHER_ROOTS_OFF);
+  if (*slot != nx_gc_push_saved_regs) {
+    g_prev_push_other_roots = *slot;
+    *slot = nx_gc_push_saved_regs;
   }
+}
 
-  uint64_t *roots = (uint64_t *)roots_addr;
-  for (int i = 0; i < 29; i++) roots[i] = ctx.cpu_gprs[i].x;
-  roots[29] = ctx.fp;
-  roots[30] = ctx.lr;
-  roots[31] = ctx.sp;
-  roots[32] = ctx.pc.x;
-  roots[33] = ctx.tpidr;
-  __atomic_store_n(&gc_thread->stack_ptr, roots_addr, __ATOMIC_RELEASE);
-  return 0;
+static void gc_mark_finished_if_no_sp(NxGcThread *gc_thread) {
+  if (gc_thread && __atomic_load_n(&gc_thread->stack_ptr, __ATOMIC_ACQUIRE) == 0)
+    __atomic_or_fetch(&gc_thread->flags, 1u, __ATOMIC_RELEASE); /* FINISHED */
 }
 
 int pthread_kill_gc(pthread_t t, int sig) {
   uintptr_t b = g_il2cpp_base;
-  if (b && sig) {
-    int suspend_sig = *(volatile int *)(b + GC_SUSPEND_SIG_OFF);
-    int restart_sig = *(volatile int *)(b + GC_RESTART_SIG_OFF);
-    void **ack_sem  = (void **)(b + GC_ACK_SEM_OFF);
-    NxGcThread *gc_thread = nx_gc_find_thread(t);
-    if (sig == suspend_sig) {
-      if (!gc_thread) return ESRCH;
-      int err = nx_gc_pause_and_capture(t, gc_thread);
-      if (err) return err;
+  if (!b || !sig) return 0;
+  if (t == pthread_self()) return 0;
+
+  int suspend_sig = *(volatile int *)(b + GC_SUSPEND_SIG_OFF);
+  int restart_sig = *(volatile int *)(b + GC_RESTART_SIG_OFF);
+  void **ack_sem  = (void **)(b + GC_ACK_SEM_OFF);
+  if (sig != suspend_sig && sig != restart_sig) return 0;
+
+  NxGcThread *gc_thread = nx_gc_find_thread(t);
+  int slot = gc_find_slot((unsigned long)t);
+
+  if (sig == suspend_sig) {
+    if (!gc_thread) return ESRCH;
+    if (slot < 0) {
+      gc_mark_finished_if_no_sp(gc_thread);
+      return ESRCH;
+    }
+    if (__atomic_load_n(&g_gc_threads[slot].stopped, __ATOMIC_ACQUIRE)) {
       uintptr_t stop_count = __atomic_load_n(
           (volatile uintptr_t *)(b + GC_STOP_COUNT_OFF), __ATOMIC_ACQUIRE);
       __atomic_store_n(&gc_thread->last_stop_count, stop_count, __ATOMIC_RELEASE);
       sem_post_fake(ack_sem);
       return 0;
     }
-    if (sig == restart_sig) {
-      if (!gc_thread) return ESRCH;
-      Result rc = threadResume((Thread *)t);
-      if (R_FAILED(rc)) return ESRCH;
-      if (*(volatile int *)(b + GC_RETRY_SIGNALS_OFF)) {
-        uintptr_t stop_count = __atomic_load_n(
-            (volatile uintptr_t *)(b + GC_STOP_COUNT_OFF), __ATOMIC_ACQUIRE);
-        __atomic_store_n(&gc_thread->last_stop_count, stop_count | 1, __ATOMIC_RELEASE);
-        sem_post_fake(ack_sem);
+    Handle h = __atomic_load_n(&g_gc_threads[slot].handle, __ATOMIC_ACQUIRE);
+    if (!h) {
+      gc_mark_finished_if_no_sp(gc_thread);
+      return ESRCH;
+    }
+
+    ThreadContext ctx;
+    int paused = 0;
+    for (int attempt = 0; attempt < 2000; attempt++) {
+      Result rc = svcSetThreadActivity(h, ThreadActivity_Paused);
+      if (R_FAILED(rc)) break;
+      if (__atomic_load_n(&g_gc_threads[slot].in_crit, __ATOMIC_ACQUIRE) > 0 && attempt < 1999) {
+        svcSetThreadActivity(h, ThreadActivity_Runnable);
+        svcSleepThread(50000ull);
+        continue;
       }
-      return 0;
+      int got_ctx = 0;
+      for (int ctry = 0; ctry < 20; ctry++) {
+        memset(&ctx, 0, sizeof(ctx));
+        if (R_SUCCEEDED(svcGetThreadContext3(&ctx, h)) && ctx.sp >= 0x1000) {
+          got_ctx = 1;
+          break;
+        }
+        svcSleepThread(50000ull);
+      }
+      if (got_ctx) {
+        paused = 1;
+        break;
+      }
+      svcSetThreadActivity(h, ThreadActivity_Runnable);
+      break;
+    }
+
+    if (!paused) {
+      gc_mark_finished_if_no_sp(gc_thread);
+      return ESRCH;
+    }
+
+    for (int i = 0; i < 29; i++) g_gc_saved_regs[slot][i] = ctx.cpu_gprs[i].x;
+    g_gc_saved_regs[slot][29] = ctx.fp;
+    g_gc_saved_regs[slot][30] = ctx.lr;
+    g_gc_saved_regs[slot][31] = 0;
+    __atomic_store_n(&g_gc_threads[slot].stopped, 1, __ATOMIC_RELEASE);
+    __atomic_add_fetch(&g_gc_world_stopped, 1, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gc_thread->stack_ptr, (uintptr_t)ctx.sp, __ATOMIC_RELEASE);
+
+    uintptr_t stop_count = __atomic_load_n(
+        (volatile uintptr_t *)(b + GC_STOP_COUNT_OFF), __ATOMIC_ACQUIRE);
+    __atomic_store_n(&gc_thread->last_stop_count, stop_count, __ATOMIC_RELEASE);
+    sem_post_fake(ack_sem);
+    return 0;
+  }
+
+  /* restart_sig */
+  if (!gc_thread || slot < 0) return ESRCH;
+  Handle h = __atomic_load_n(&g_gc_threads[slot].handle, __ATOMIC_ACQUIRE);
+  if (!h) return ESRCH;
+  memset(g_gc_saved_regs[slot], 0, sizeof(g_gc_saved_regs[slot]));
+  if (__atomic_exchange_n(&g_gc_threads[slot].stopped, 0, __ATOMIC_ACQ_REL)) {
+    __atomic_sub_fetch(&g_gc_world_stopped, 1, __ATOMIC_ACQ_REL);
+  }
+  Result rc = svcSetThreadActivity(h, ThreadActivity_Runnable);
+  if (R_FAILED(rc)) return ESRCH;
+  if (*(volatile int *)(b + GC_RETRY_SIGNALS_OFF)) {
+    uintptr_t cur = __atomic_load_n(&gc_thread->last_stop_count, __ATOMIC_ACQUIRE);
+    if (!(cur & 1u)) {
+      __atomic_store_n(&gc_thread->last_stop_count, cur | 1u, __ATOMIC_RELEASE);
+      sem_post_fake(ack_sem);
     }
   }
   return 0;

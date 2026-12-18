@@ -40,7 +40,16 @@ typedef struct {
 
 static UHandle *uh_new(int kind){
   UHandle *h = calloc(1,sizeof *h);
-  h->tag = UJ_TAG; h->kind = kind; h->fd = -1; return h;
+  if (!h) return NULL;
+  h->tag = UJ_TAG; h->kind = kind; h->fd = -1;
+  return (UHandle *)jni_reg_local(h);
+}
+void unity_handle_free(void *p){
+  UHandle *h = p;
+  if (!h || h->tag != UJ_TAG) return;
+  if (h->fp) fclose(h->fp);
+  if (h->fd >= 0 && h->kind == UJ_AFD) close(h->fd);
+  free(h);
 }
 static int is_uh(void *p,int kind){ UHandle*h=p; return h && h->tag==UJ_TAG && h->kind==kind; }
 
@@ -184,7 +193,10 @@ void *unity_dispatch_object(void *recv, const void *id_, va_list va){ const stru
 
   if (has(cls,"AssetFileDescriptor")){
     if (has(m,"getFileDescriptor") || has(m,"getParcelFileDescriptor")){
-      UHandle*a=recv; UHandle*fd=uh_new(UJ_FD); fd->fd = is_uh(a,UJ_AFD)?a->fd:-1; return fd;
+      UHandle*a=recv; UHandle*fd=uh_new(UJ_FD);
+      if (is_uh(a,UJ_AFD)) { fd->fd = a->fd; a->fd = -1; }
+      else fd->fd = -1;
+      return fd;
     }
     return jni_make_object("AssetFileDescriptor");
   }

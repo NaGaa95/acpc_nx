@@ -3,11 +3,15 @@
 #ifndef __CONFIG_H__
 #define __CONFIG_H__
 
-#define MMAP_ARENA_ALIGN    ((size_t)64 * 1024 * 1024)
-#define MMAP_FIXED_BYTES    ((size_t) 192 * 1024 * 1024)
+/* Unity 2022 uses a 12-bit region index: 64 MiB covers 36-bit (256 GiB max),
+ * 128 MiB covers full 39-bit (512 GiB max) forwarders and Title Takeover. */
+#define MMAP_ARENA_ALIGN_36 ((size_t)  64 * 1024 * 1024)
+#define MMAP_ARENA_ALIGN_39 ((size_t) 128 * 1024 * 1024)
+#define MMAP_ARENA_ALIGN    MMAP_ARENA_ALIGN_36
+#define MMAP_FIXED_BYTES    ((size_t) 256 * 1024 * 1024)
 #define OC_WINDOW_BYTES     ((size_t)8192 * 1024 * 1024)
 #define OC_POOL_TARGET      ((size_t)1792 * 1024 * 1024)
-#define NEWLIB_HEAP_MIN     ((size_t)1024 * 1024 * 1024)
+#define NEWLIB_HEAP_MIN     ((size_t) 896 * 1024 * 1024)
 
 #define ACPC_PACKAGE       "com.nintendo.zasa"
 #define ACPC_VERSION_CODE  51472

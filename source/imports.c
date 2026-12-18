@@ -216,7 +216,7 @@ int pthread_mutex_timedlock_fake(pthread_mutex_t **uid, const struct timespec *a
     if (pthread_mutex_trylock(m) == 0) return 0;
     svcSleepThread(1000000ull);
   }
-  return ETIMEDOUT;
+  return 110; /* bionic ETIMEDOUT */
 }
 
 int pthread_cond_init_fake(pthread_cond_t **cnd, const int *attr) {
@@ -292,8 +292,9 @@ int pthread_cond_timedwait_fake(pthread_cond_t **cnd, pthread_mutex_t **mtx, con
   if (ret != 0) return ret;
   ret = ensure_mutex(mtx, &m);
   if (ret != 0) return ret;
-  return t ? pthread_cond_timedwait(c, m, t)
-           : pthread_cond_wait(c, m);
+  int r = t ? pthread_cond_timedwait(c, m, t)
+            : pthread_cond_wait(c, m);
+  return (r == ETIMEDOUT) ? 110 : r; /* bionic ETIMEDOUT */
 }
 
 int pthread_once_fake(volatile int *once, void (*init)(void)) {
@@ -339,6 +340,7 @@ static void drain_fake_thread_keys(void);
 
 static void thread_start_cleanup(void *p) {
   ThreadStart *ts = p;
+  gc_unregister_thread((unsigned long)pthread_self());
   drain_fake_thread_keys();
   armSetTlsRw(ts->native_tls);
   free(ts);
@@ -350,6 +352,7 @@ static void *thread_trampoline(void *p) {
   ts->native_tls = armGetTlsRw();
   pthread_cleanup_push(thread_start_cleanup, ts);
   install_bionic_tls(ts->tls);
+  gc_register_thread((unsigned long)pthread_self(), threadGetCurHandle());
   ret = ts->entry(ts->arg);
   pthread_cleanup_pop(1);
   return ret;
